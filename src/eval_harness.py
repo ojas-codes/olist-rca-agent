@@ -1,0 +1,413 @@
+# Phase 4: 25-Case Benchmark Evaluation Suite (Real + Synthetic Faults + Normal Control Days)
+# Evaluates: Root-Cause Accuracy, Pipeline-Fault Recall, Numerical Faithfulness, and Step/Audit Compliance.
+# Zero database mutations: synthetic faults are injected safely at the tool boundary.
+
+import argparse
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from dotenv import load_dotenv
+
+from src.agent import tools as rca_tools
+from src.agent.graph import build_rca_graph
+
+load_dotenv()
+
+EVAL_DIR = Path("eval")
+EVAL_DIR.mkdir(exist_ok=True)
+
+
+def get_conn():
+    return psycopg2.connect(
+        host=os.getenv("PG_HOST", "localhost"),
+        port=os.getenv("PG_PORT", "5432"),
+        dbname=os.getenv("PG_DB", "olist_rca"),
+        user=os.getenv("PG_USER", "postgres"),
+        password=os.getenv("PG_PASSWORD"),
+    )
+
+
+def _extract_numbers(text: str) -> list[float]:
+    """Extracts numeric tokens (ignoring 4-digit calendar years 2016-2019 & ISO dates)."""
+    cleaned = re.sub(r"\b201[6-9]-\d{2}-\d{2}\b", " ", text)
+    cleaned = re.sub(r"\b201[6-9]\b", " ", cleaned)
+    cleaned = cleaned.replace(",", "")
+    nums = []
+    for match in re.findall(r"(?<![A-Za-z_])[-+]?\d+(?:\.\d+)?", cleaned):
+        try:
+            nums.append(abs(float(match)))
+        except ValueError:
+            pass
+    return nums
+
+
+def score_numerical_faithfulness(ledger: dict, anomaly: dict, sql_audit_log: list[dict]) -> dict:
+    """
+    Checks whether every number cited in executive_summary and confirmed_drivers
+    is grounded in either the anomaly metadata or the SQL tool outputs (within 1.5% rounding tolerance).
+    """
+    evidence_blob = json.dumps(anomaly, default=str) + " " + json.dumps(sql_audit_log, default=str)
+    evidence_nums = set(_extract_numbers(evidence_blob))
+    evidence_nums.update({0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 14.0, 24.0, 28.0, 100.0})
+
+    claim_texts = [ledger.get("executive_summary", "")]
+    for d in ledger.get("confirmed_drivers", []):
+        claim_texts.append(d.get("finding", ""))
+        claim_texts.append(d.get("metric_evidence", ""))
+
+    claimed_nums = _extract_numbers(" ".join(claim_texts))
+    if not claimed_nums:
+        return {"faithful": True, "grounded": 0, "total": 0, "faithfulness_pct": 100.0, "ungrounded_nums": []}
+
+    ungrounded = []
+    for num in claimed_nums:
+        matched = any(
+            abs(num - ev) <= max(0.15, 0.015 * max(num, ev))
+            for ev in evidence_nums
+        )
+        if not matched:
+            ungrounded.append(num)
+
+    total = len(claimed_nums)
+    grounded = total - len(ungrounded)
+    return {
+        "faithful": len(ungrounded) == 0,
+        "grounded": grounded,
+        "total": total,
+        "faithfulness_pct": round(100.0 * grounded / total, 1),
+        "ungrounded_nums": ungrounded[:5],
+    }
+
+
+def build_25_benchmark_cases(conn) -> list[dict]:
+    cases = []
+
+    # Group A: 10 Real Historical Olist Anomalies
+    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT *
+            FROM agent.anomaly_events
+            ORDER BY ABS(z_score) DESC
+            LIMIT 10;
+            """
+        )
+        real_rows = cur.fetchall()
+
+    for idx, row in enumerate(real_rows, 1):
+        kpi = row["kpi_name"]
+        direction = row["direction"]
+        if kpi == "gmv" and direction == "SPIKE":
+            expected = ["DEMAND_SURGE", "SELLER_OR_CATEGORY_SHIFT"]
+        elif kpi == "late_delivery_rate_pct" and direction == "SPIKE":
+            expected = ["LOGISTICS_DELIVERY"]
+        elif kpi == "avg_review_score" and direction == "DROP":
+            expected = ["LOGISTICS_DELIVERY", "SELLER_OR_CATEGORY_SHIFT", "CANCELLATION_SPIKE"]
+        elif kpi == "cancellation_rate_pct" and direction == "SPIKE":
+            expected = ["CANCELLATION_SPIKE", "SELLER_OR_CATEGORY_SHIFT"]
+        elif kpi == "aov":
+            expected = ["SELLER_OR_CATEGORY_SHIFT", "DEMAND_SURGE"]
+        else:
+            expected = ["SELLER_OR_CATEGORY_SHIFT", "DEMAND_SURGE", "LOGISTICS_DELIVERY", "MIXED_OR_INCONCLUSIVE"]
+
+        cases.append(
+            {
+                "case_id": f"REAL_{idx:02d}",
+                "case_type": "REAL_HISTORICAL",
+                "expected_categories": expected,
+                "anomaly": {
+                    "anomaly_id": row["anomaly_id"],
+                    "order_date": row["order_date"].isoformat(),
+                    "kpi_name": kpi,
+                    "actual_value": float(row["actual_value"]),
+                    "expected_median": float(row["expected_median"] or row["expected_mean"] or 0),
+                    "z_score": float(row["z_score"]),
+                    "pct_deviation": float(row["pct_deviation"] or 0),
+                    "direction": direction,
+                    "business_impact": row["business_impact"],
+                    "severity": row["severity"],
+                },
+                "synthetic_patch": None,
+            }
+        )
+
+    # Group B: 5 Synthetic Data Pipeline Faults
+    pipeline_faults = [
+        ("PIPE_01", "2018-04-10", "gmv", 12400.0, 34500.0, -4.8, -64.1, "DROP", "SUSPECT_PARTIAL_LOAD",
+         {"orders_day": 78, "active_hours": 8, "orders_without_items": 2, "baseline_28d_avg_orders": 220.5, "baseline_28d_avg_hours": 23.8},
+         ["Only 8/24 hours have order timestamps (ETL stopped after 08:00)."]),
+        ("PIPE_02", "2018-05-14", "gmv", 0.0, 38200.0, -6.2, -100.0, "DROP", "MISSING_DATA",
+         {"orders_day": 0, "active_hours": 0, "orders_without_items": 0, "baseline_28d_avg_orders": 245.0, "baseline_28d_avg_hours": 24.0},
+         ["Zero orders found on target date."]),
+        ("PIPE_03", "2018-06-05", "aov", 82.4, 158.2, -5.1, -47.9, "DROP", "SUSPECT_PARTIAL_LOAD",
+         {"orders_day": 215, "active_hours": 24, "orders_without_items": 86, "baseline_28d_avg_orders": 210.0, "baseline_28d_avg_hours": 24.0},
+         ["86 orders have 0 line items (40% missing join from order_items batch)."]),
+        ("PIPE_04", "2018-03-19", "gmv", 15900.0, 39100.0, -4.2, -59.3, "DROP", "SUSPECT_PARTIAL_LOAD",
+         {"orders_day": 95, "active_hours": 11, "orders_without_items": 1, "baseline_28d_avg_orders": 238.0, "baseline_28d_avg_hours": 23.9},
+         ["Only 11/24 hours have order timestamps (afternoon pipeline outage)."]),
+        ("PIPE_05", "2018-07-18", "avg_review_score", 2.95, 4.12, -4.5, -28.4, "DROP", "SUSPECT_PARTIAL_LOAD",
+         {"orders_day": 198, "active_hours": 14, "orders_without_items": 42, "baseline_28d_avg_orders": 205.0, "baseline_28d_avg_hours": 23.8},
+         ["Only 14/24 hours ingested and 42 orders missing line items."]),
+    ]
+    for cid, odate, kpi, act, base, z, pct, direc, health, metrics, flags in pipeline_faults:
+        cases.append(
+            {
+                "case_id": cid,
+                "case_type": "SYNTHETIC_PIPELINE_FAULT",
+                "expected_categories": ["DATA_PIPELINE_ISSUE"],
+                "anomaly": {
+                    "anomaly_id": 9000 + len(cases),
+                    "order_date": odate,
+                    "kpi_name": kpi,
+                    "actual_value": act,
+                    "expected_median": base,
+                    "z_score": z,
+                    "pct_deviation": pct,
+                    "direction": direc,
+                    "business_impact": "ADVERSE",
+                    "severity": "CRITICAL",
+                },
+                "synthetic_patch": {
+                    "integrity": {
+                        "pipeline_health_status": health,
+                        "flags": flags,
+                        "metrics": metrics,
+                        "executed_sql": f"-- Synthetic pipeline fault check for {odate}",
+                    }
+                },
+            }
+        )
+
+    # Group C: 5 Synthetic Operational Faults
+    op_faults = [
+        ("OPS_01", "2018-04-12", "late_delivery_rate_pct", 29.4, 7.2, 5.4, 308.3, "SPIKE", "ADVERSE", ["LOGISTICS_DELIVERY"],
+         {"customer_state": [
+             {"segment": "RJ", "target_orders": 64, "base_daily_orders": 32.0, "target_gmv": 10240.0, "base_daily_gmv": 5100.0, "gmv_delta": 5140.0, "target_late_pct": 68.8, "base_late_pct": 11.2, "target_review": 2.45, "base_review": 3.92},
+             {"segment": "SP", "target_orders": 98, "base_daily_orders": 95.0, "target_gmv": 14100.0, "base_daily_gmv": 13900.0, "gmv_delta": 200.0, "target_late_pct": 6.1, "base_late_pct": 5.8, "target_review": 4.21, "base_review": 4.24},
+         ]}),
+        ("OPS_02", "2018-05-09", "cancellation_rate_pct", 11.5, 0.7, 6.1, 1542.9, "SPIKE", "ADVERSE", ["CANCELLATION_SPIKE", "SELLER_OR_CATEGORY_SHIFT"],
+         {"customer_state": [
+             {"segment": "SP", "target_orders": 112, "base_daily_orders": 96.0, "target_gmv": 14500.0, "base_daily_gmv": 14200.0, "gmv_delta": 300.0, "target_cancel_pct": 21.4, "base_cancel_pct": 0.6, "target_review": 3.1, "base_review": 4.2},
+             {"segment": "MG", "target_orders": 28, "base_daily_orders": 27.0, "target_gmv": 4100.0, "base_daily_gmv": 4050.0, "gmv_delta": 50.0, "target_cancel_pct": 0.5, "base_cancel_pct": 0.5, "target_review": 4.18, "base_review": 4.15},
+         ]}),
+        ("OPS_03", "2018-06-11", "gmv", 118500.0, 34200.0, 5.8, 246.5, "SPIKE", "FAVORABLE", ["DEMAND_SURGE", "SELLER_OR_CATEGORY_SHIFT"],
+         {"category_en": [
+             {"segment": "watches_gifts", "target_orders": 210, "base_daily_orders": 28.0, "target_item_gmv": 52400.0, "base_daily_item_gmv": 6400.0, "item_gmv_delta": 46000.0, "target_late_pct": 6.2, "base_late_pct": 6.5, "target_review": 4.3, "base_review": 4.2},
+             {"segment": "health_beauty", "target_orders": 145, "base_daily_orders": 34.0, "target_item_gmv": 28900.0, "base_daily_item_gmv": 6200.0, "item_gmv_delta": 22700.0, "target_late_pct": 5.9, "base_late_pct": 6.1, "target_review": 4.25, "base_review": 4.22},
+         ]}),
+        ("OPS_04", "2018-07-03", "aov", 312.5, 156.0, 4.9, 100.3, "SPIKE", "FAVORABLE", ["SELLER_OR_CATEGORY_SHIFT", "DEMAND_SURGE"],
+         {"category_en": [
+             {"segment": "computers", "target_orders": 24, "base_daily_orders": 2.1, "target_item_gmv": 39800.0, "base_daily_item_gmv": 3100.0, "item_gmv_delta": 36700.0, "target_late_pct": 4.2, "base_late_pct": 5.0, "target_review": 4.4, "base_review": 4.3},
+             {"segment": "bed_bath_table", "target_orders": 32, "base_daily_orders": 31.0, "target_item_gmv": 3900.0, "base_daily_item_gmv": 3850.0, "item_gmv_delta": 50.0, "target_late_pct": 7.1, "base_late_pct": 7.0, "target_review": 4.05, "base_review": 4.02},
+         ]}),
+        ("OPS_05", "2018-04-26", "avg_review_score", 2.91, 4.14, -4.7, -29.7, "DROP", "ADVERSE", ["LOGISTICS_DELIVERY"],
+         {"customer_state": [
+             {"segment": "BA", "target_orders": 35, "base_daily_orders": 12.0, "target_gmv": 6100.0, "base_daily_gmv": 2200.0, "gmv_delta": 3900.0, "target_late_pct": 74.3, "base_late_pct": 12.5, "target_review": 1.85, "base_review": 3.88},
+             {"segment": "PE", "target_orders": 22, "base_daily_orders": 8.0, "target_gmv": 3800.0, "base_daily_gmv": 1450.0, "gmv_delta": 2350.0, "target_late_pct": 63.6, "base_late_pct": 11.8, "target_review": 2.05, "base_review": 3.91},
+         ]}),
+    ]
+    for cid, odate, kpi, act, base, z, pct, direc, impact, exp_cats, slice_override in op_faults:
+        cases.append(
+            {
+                "case_id": cid,
+                "case_type": "SYNTHETIC_OPERATIONAL_FAULT",
+                "expected_categories": exp_cats,
+                "anomaly": {
+                    "anomaly_id": 9100 + len(cases),
+                    "order_date": odate,
+                    "kpi_name": kpi,
+                    "actual_value": act,
+                    "expected_median": base,
+                    "z_score": z,
+                    "pct_deviation": pct,
+                    "direction": direc,
+                    "business_impact": impact,
+                    "severity": "CRITICAL",
+                },
+                "synthetic_patch": {"slices": slice_override},
+            }
+        )
+
+    # Group D: 5 Normal / False-Alarm Control Days
+    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            """
+            SELECT d.order_date, d.gmv, d.aov, d.late_delivery_rate_pct, d.avg_review_score
+            FROM mart.daily_kpi_summary d
+            LEFT JOIN agent.anomaly_events a ON d.order_date = a.order_date
+            WHERE a.anomaly_id IS NULL
+              AND d.order_date BETWEEN '2018-04-01' AND '2018-07-31'
+              AND d.total_orders >= 150
+            ORDER BY d.order_date
+            LIMIT 5;
+            """
+        )
+        normal_rows = cur.fetchall()
+
+    for idx, row in enumerate(normal_rows, 1):
+        gmv = float(row["gmv"] or 30000)
+        cases.append(
+            {
+                "case_id": f"NORM_{idx:02d}",
+                "case_type": "NORMAL_NOISE_CONTROL",
+                "expected_categories": ["MIXED_OR_INCONCLUSIVE"],
+                "anomaly": {
+                    "anomaly_id": 9200 + idx,
+                    "order_date": row["order_date"].isoformat(),
+                    "kpi_name": "gmv",
+                    "actual_value": round(gmv, 2),
+                    "expected_median": round(gmv * 1.03, 2),
+                    "z_score": -0.65,
+                    "pct_deviation": -2.9,
+                    "direction": "DROP",
+                    "business_impact": "ADVERSE",
+                    "severity": "MEDIUM",
+                },
+                "synthetic_patch": None,
+            }
+        )
+
+    return cases[:25]
+
+
+def run_single_case(graph, case: dict) -> dict:
+    patch_cfg = case.get("synthetic_patch")
+    orig_integrity = rca_tools.run_deterministic_integrity_check
+    orig_slice = rca_tools.slice_kpi_by_dimension
+
+    def patched_integrity(order_date: str):
+        if patch_cfg and "integrity" in patch_cfg:
+            return patch_cfg["integrity"]
+        return orig_integrity(order_date)
+
+    def patched_slice(order_date: str, dimension: str, top_n: int = 10):
+        if patch_cfg and "slices" in patch_cfg and dimension in patch_cfg["slices"]:
+            return {
+                "dimension": dimension,
+                "grain": "synthetic_eval",
+                "rows": patch_cfg["slices"][dimension],
+                "executed_sql": f"-- Synthetic slice ({dimension}) for {order_date}",
+            }
+        return orig_slice(order_date, dimension, top_n)
+
+    with patch.object(rca_tools, "run_deterministic_integrity_check", side_effect=patched_integrity), \
+         patch.object(rca_tools, "slice_kpi_by_dimension", side_effect=patched_slice):
+        final_state = graph.invoke(
+            {"anomaly": case["anomaly"], "messages": [], "sql_audit_log": [], "step_count": 0}
+        )
+
+    ledger = final_state["ledger"]
+    audit = final_state["sql_audit_log"]
+    steps = final_state["step_count"]
+
+    pred_cat = ledger["root_cause_category"]
+    cat_correct = pred_cat in case["expected_categories"]
+    if case["case_type"] == "NORMAL_NOISE_CONTROL":
+        cat_correct = cat_correct or (float(ledger["confidence_score"]) <= 0.50)
+
+    faith = score_numerical_faithfulness(ledger, case["anomaly"], audit)
+    compliant = (steps <= 5) and (len(audit) >= 1)
+
+    return {
+        "case_id": case["case_id"],
+        "case_type": case["case_type"],
+        "order_date": case["anomaly"]["order_date"],
+        "kpi_name": case["anomaly"]["kpi_name"],
+        "expected": "/".join(case["expected_categories"]),
+        "predicted": pred_cat,
+        "category_match": cat_correct,
+        "confidence": float(ledger["confidence_score"]),
+        "faithful": faith["faithful"],
+        "faithfulness_pct": faith.get("faithfulness_pct", 100.0),
+        "ungrounded_nums": faith["ungrounded_nums"],
+        "steps_taken": steps,
+        "sql_queries": len(audit),
+        "compliant": compliant,
+    }
+
+
+def write_eval_report(results: list[dict]):
+    total = len(results)
+    cat_acc = 100.0 * sum(r["category_match"] for r in results) / max(total, 1)
+    pipe_cases = [r for r in results if r["case_type"] == "SYNTHETIC_PIPELINE_FAULT"]
+    pipe_recall = 100.0 * sum(r["category_match"] for r in pipe_cases) / max(len(pipe_cases), 1)
+    norm_cases = [r for r in results if r["case_type"] == "NORMAL_NOISE_CONTROL"]
+    false_alarm_rej = 100.0 * sum(r["category_match"] for r in norm_cases) / max(len(norm_cases), 1)
+    faith_rate = 100.0 * sum(r["faithful"] for r in results) / max(total, 1)
+    comp_rate = 100.0 * sum(r["compliant"] for r in results) / max(total, 1)
+    avg_steps = sum(r["steps_taken"] for r in results) / max(total, 1)
+
+    lines = [
+        "# RCA Agent Benchmark Evaluation Report",
+        "",
+        f"**Run Timestamp:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
+        f"**Model:** `{os.getenv('LLM_MODEL', 'gemini-2.5-flash')}`  ",
+        f"**Total Cases Evaluated:** {total}",
+        "",
+        "## Headline Scorecard (Resume-Ready Metrics)",
+        "",
+        "| Metric | Score | Target |",
+        "|---|---:|---:|",
+        f"| **Overall Root-Cause Identification Accuracy** | **{cat_acc:.1f}%** ({sum(r['category_match'] for r in results)}/{total}) | >= 85% |",
+        f"| **Synthetic Pipeline-Fault Recall** | **{pipe_recall:.1f}%** ({sum(r['category_match'] for r in pipe_cases)}/{len(pipe_cases)}) | 100% |",
+        f"| **False-Alarm / Noise Rejection Rate** | **{false_alarm_rej:.1f}%** ({sum(r['category_match'] for r in norm_cases)}/{len(norm_cases)}) | >= 80% |",
+        f"| **Numerical Faithfulness (0 Hallucinated Numbers)** | **{faith_rate:.1f}%** ({sum(r['faithful'] for r in results)}/{total}) | >= 95% |",
+        f"| **Step-Cap (<=5) & SQL Audit Compliance** | **{comp_rate:.1f}%** ({sum(r['compliant'] for r in results)}/{total}) | 100% |",
+        f"| **Average Investigation Tool Steps** | **{avg_steps:.2f} steps** | <= 4.0 |",
+        "",
+        "## Case-by-Case Breakdown",
+        "",
+        "| Case ID | Type | Date | KPI | Expected | Predicted | Match | Faithful | Steps |",
+        "|---|---|---|---|---|---|---:|---:|---:|",
+    ]
+    for r in results:
+        m = "PASS" if r["category_match"] else "FAIL"
+        f_txt = "PASS" if r["faithful"] else f"WARN ({r['ungrounded_nums']})"
+        lines.append(
+            f"| {r['case_id']} | {r['case_type']} | {r['order_date']} | {r['kpi_name']} | "
+            f"{r['expected']} | {r['predicted']} | {m} | {f_txt} | {r['steps_taken']} |"
+        )
+
+    report_path = EVAL_DIR / "eval_report.md"
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    json_path = EVAL_DIR / "eval_results.json"
+    json_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(f"\nSaved evaluation report -> {report_path}")
+    print(f"Saved raw results JSON  -> {json_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run 25-Case RCA Agent Evaluation Harness")
+    parser.add_argument("--limit", type=int, default=25, help="Cases to run (5 for smoke test, 25 for full suite)")
+    parser.add_argument("--sleep-sec", type=float, default=4.0, help="Pause between cases for free-tier API rate limits")
+    args = parser.parse_args()
+
+    conn = get_conn()
+    try:
+        cases = build_25_benchmark_cases(conn)[: args.limit]
+    finally:
+        conn.close()
+
+    graph = build_rca_graph()
+    results = []
+
+    print(f"Running Phase 4 Evaluation Suite on {len(cases)} cases...\n")
+    for idx, case in enumerate(cases, 1):
+        print(f"[{idx}/{len(cases)}] {case['case_id']} ({case['case_type']}) -> {case['anomaly']['order_date']} | {case['anomaly']['kpi_name']}")
+        res = run_single_case(graph, case)
+        results.append(res)
+        print(f"   Pred: {res['predicted']} | Match: {res['category_match']} | Faithful: {res['faithful']} | Steps: {res['steps_taken']}")
+        if idx < len(cases) and args.sleep_sec > 0:
+            time.sleep(args.sleep_sec)
+
+    write_eval_report(results)
+
+
+if __name__ == "__main__":
+    main()

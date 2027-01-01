@@ -1,0 +1,102 @@
+// =========================================================================
+// Copy-Paste DAX Measures for Olist Autonomous RCA Command Center
+// Create a dedicated Measure Table in Power BI: Home -> Enter Data -> "_Measures"
+// =========================================================================
+
+// --- 1. Core Commercial & Ops KPIs ---
+Total GMV =
+CALCULATE(
+    SUM('mart fact_orders'[gross_order_value]),
+    'mart fact_orders'[is_canceled] = 0
+)
+
+Total Orders =
+COUNTROWS('mart fact_orders')
+
+Delivered Orders =
+CALCULATE(
+    COUNTROWS('mart fact_orders'),
+    'mart fact_orders'[order_status] = "delivered"
+)
+
+AOV =
+DIVIDE([Total GMV], CALCULATE([Total Orders], 'mart fact_orders'[is_canceled] = 0), 0)
+
+Late Delivery Rate % =
+DIVIDE(
+    CALCULATE(SUM('mart fact_orders'[is_late_delivery]), 'mart fact_orders'[order_status] = "delivered"),
+    [Delivered Orders],
+    0
+)
+
+On-Time Delivery Rate % =
+1 - [Late Delivery Rate %]
+
+Cancellation Rate % =
+DIVIDE(
+    SUM('mart fact_orders'[is_canceled]),
+    [Total Orders],
+    0
+)
+
+Avg Review Score =
+AVERAGE('mart fact_orders'[avg_review_score])
+
+// --- 2. Rolling 28-Day Baselines (Time Intelligence) ---
+GMV 28D Rolling Avg =
+VAR CurrentDt = MAX('mart dim_date'[date_key])
+RETURN
+CALCULATE(
+    AVERAGEX(VALUES('mart dim_date'[date_key]), [Total GMV]),
+    DATESINPERIOD('mart dim_date'[date_key], CurrentDt - 1, -28, DAY)
+)
+
+GMV vs 28D Baseline % =
+DIVIDE([Total GMV] - [GMV 28D Rolling Avg], [GMV 28D Rolling Avg], 0)
+
+// --- 3. Anomaly & Agent Governance Measures ---
+Flagged Anomaly Count =
+COUNTROWS('agent anomaly_events')
+
+Adverse Anomalies =
+CALCULATE(
+    COUNTROWS('agent anomaly_events'),
+    'agent anomaly_events'[business_impact] = "ADVERSE"
+)
+
+Investigated Ledgers =
+COUNTROWS('agent vw_rca_ledger_pbi')
+
+Pending Human Approval =
+CALCULATE(
+    COUNTROWS('agent vw_rca_ledger_pbi'),
+    'agent vw_rca_ledger_pbi'[review_status] = "PENDING_REVIEW"
+)
+
+Approval Rate % =
+DIVIDE(
+    CALCULATE(COUNTROWS('agent vw_rca_ledger_pbi'), 'agent vw_rca_ledger_pbi'[review_status] = "APPROVED"),
+    [Investigated Ledgers],
+    0
+)
+
+Avg AI Confidence =
+AVERAGE('agent vw_rca_ledger_pbi'[confidence_score])
+
+Avg Agent Steps =
+AVERAGE('agent vw_rca_ledger_pbi'[steps_taken])
+
+// --- 4. Dynamic AI Brief Card ---
+Selected AI Brief =
+IF(
+    HASONEVALUE('agent vw_rca_ledger_pbi'[order_date]),
+    SELECTEDVALUE('agent vw_rca_ledger_pbi'[executive_summary]),
+    "Click any anomaly row or flagged spike on the trend chart to read the AI Root-Cause Brief."
+)
+
+Selected Confirmed Drivers =
+IF(
+    HASONEVALUE('agent vw_rca_ledger_pbi'[order_date]),
+    SELECTEDVALUE('agent vw_rca_ledger_pbi'[confirmed_drivers_text]),
+    "Select an investigated anomaly to inspect SQL-verified drivers."
+)

@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/raw/*.csv
+logs/*.json
+exports/*.xlsx
+!exports/sample_weekly_ops_action_tracker.xlsx
+.DS_Store
+Thumbs.db
