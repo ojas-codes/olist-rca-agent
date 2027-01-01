@@ -155,8 +155,14 @@ SELECT
     order_date,
     COUNT(*)                                                                            AS total_orders,
     COUNT(*) FILTER (WHERE order_status = 'delivered')                                  AS delivered_orders,
-    SUM(gross_order_value) FILTER (WHERE order_status NOT IN ('canceled', 'unavailable')) AS gmv,
-    AVG(gross_order_value) FILTER (WHERE order_status NOT IN ('canceled', 'unavailable')) AS aov,
+    COALESCE(
+        ROUND(SUM(gross_order_value) FILTER (WHERE order_status NOT IN ('canceled', 'unavailable')), 2),
+        0
+    )                                                                                   AS gmv,
+    ROUND(
+        AVG(gross_order_value) FILTER (WHERE order_status NOT IN ('canceled', 'unavailable')),
+        2
+    )                                                                                   AS aov,
     ROUND(100.0 * SUM(is_canceled) / NULLIF(COUNT(*), 0), 2)                            AS cancellation_rate_pct,
     ROUND(
         100.0 * SUM(is_late_delivery)

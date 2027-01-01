@@ -1,32 +1,56 @@
 # One-Command Beginner Setup Script: Creates DB, Schemas, Raw Tables, Loads CSVs, Builds Star Schema & Agent Tables
 import os
+import sys
 from pathlib import Path
-import psycopg2
-from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+load_dotenv(PROJECT_ROOT / ".env")
+
+try:
+    import psycopg2
+    from psycopg2 import sql
+    from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+except ImportError:
+    psycopg2 = None
+    sql = None
+    ISOLATION_LEVEL_AUTOCOMMIT = None
 
 from src.load_raw_postgres import load_all_csvs
 
-load_dotenv()
+SQL_DIR = PROJECT_ROOT / "sql"
 
-SQL_DIR = Path("sql")
+
+def _require_pg_password() -> str:
+    if psycopg2 is None:
+        raise ModuleNotFoundError("psycopg2 is not installed. Run: pip install -r requirements.txt")
+    pw = os.getenv("PG_PASSWORD")
+    if not pw or pw == "your_postgres_password_here":
+        raise RuntimeError(
+            "PG_PASSWORD is not configured. Copy .env.example to .env and set your real PostgreSQL password."
+        )
+    return pw
 
 
 def ensure_database_exists():
+    pw = _require_pg_password()
     db_name = os.getenv("PG_DB", "olist_rca")
     conn = psycopg2.connect(
         host=os.getenv("PG_HOST", "localhost"),
         port=os.getenv("PG_PORT", "5432"),
         dbname="postgres",
         user=os.getenv("PG_USER", "postgres"),
-        password=os.getenv("PG_PASSWORD"),
+        password=pw,
     )
     conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (db_name,))
             if not cur.fetchone():
-                cur.execute(f'CREATE DATABASE "{db_name}";')
+                cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
                 print(f"[1/5] Created PostgreSQL database '{db_name}'.")
             else:
                 print(f"[1/5] Database '{db_name}' already exists.")
@@ -44,6 +68,7 @@ def run_sql_file(conn, filename: str):
 
 
 def main():
+    pw = _require_pg_password()
     ensure_database_exists()
 
     conn = psycopg2.connect(
@@ -51,7 +76,7 @@ def main():
         port=os.getenv("PG_PORT", "5432"),
         dbname=os.getenv("PG_DB", "olist_rca"),
         user=os.getenv("PG_USER", "postgres"),
-        password=os.getenv("PG_PASSWORD"),
+        password=pw,
     )
     try:
         print("[2/5] Creating schemas, read-only AI role, and raw tables...")

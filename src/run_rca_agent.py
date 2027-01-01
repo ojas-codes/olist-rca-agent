@@ -2,29 +2,47 @@
 import argparse
 import json
 import os
+import sys
 import time
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-import psycopg2
-from psycopg2.extras import RealDictCursor, Json
 from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+load_dotenv(PROJECT_ROOT / ".env")
+
+try:
+    import psycopg2
+    from psycopg2.extras import Json, RealDictCursor
+except ImportError:
+    psycopg2 = None
+    Json = None
+    RealDictCursor = None
 
 from src.agent.graph import build_rca_graph
 
-load_dotenv()
-
-LOGS_DIR = Path("logs")
+LOGS_DIR = PROJECT_ROOT / "logs"
 LOGS_DIR.mkdir(exist_ok=True)
 
 
 def get_writer_connection():
+    if psycopg2 is None:
+        raise ModuleNotFoundError("psycopg2 is not installed. Run: pip install -r requirements.txt")
+    pw = os.getenv("PG_PASSWORD")
+    if not pw or pw == "your_postgres_password_here":
+        raise RuntimeError(
+            "PG_PASSWORD is not configured. Copy .env.example to .env and set your real PostgreSQL password."
+        )
     return psycopg2.connect(
         host=os.getenv("PG_HOST", "localhost"),
         port=os.getenv("PG_PORT", "5432"),
         dbname=os.getenv("PG_DB", "olist_rca"),
         user=os.getenv("PG_USER", "postgres"),
-        password=os.getenv("PG_PASSWORD"),
+        password=pw,
     )
 
 
@@ -33,7 +51,7 @@ def _normalize_row(row: dict) -> dict:
     for k, v in row.items():
         if isinstance(v, Decimal):
             out[k] = float(v)
-        elif isinstance(v, date):
+        elif isinstance(v, (date, datetime)):
             out[k] = v.isoformat()
         else:
             out[k] = v
@@ -68,11 +86,11 @@ def save_ledger(conn, anomaly: dict, ledger: dict, sql_audit_log: list[dict], st
             pipeline_health_status, confidence_score, executive_summary,
             primary_driver_entity, confirmed_drivers, hypotheses,
             data_limitations, next_tests, executed_sql_queries,
-            steps_taken, model_used, review_status
+            steps_taken, model_used, review_status, reviewer_notes
         )
         VALUES (
             %s, %s, %s, %s, %s, %s, %s, %s,
-            %s, %s, %s, %s, %s, %s, %s, 'PENDING_REVIEW'
+            %s, %s, %s, %s, %s, %s, %s, 'PENDING_REVIEW', NULL
         )
         ON CONFLICT (anomaly_id) DO UPDATE SET
             root_cause_category    = EXCLUDED.root_cause_category,
@@ -88,6 +106,7 @@ def save_ledger(conn, anomaly: dict, ledger: dict, sql_audit_log: list[dict], st
             steps_taken            = EXCLUDED.steps_taken,
             model_used             = EXCLUDED.model_used,
             review_status          = 'PENDING_REVIEW',
+            reviewer_notes         = NULL,
             created_at             = NOW();
     """
     with conn.cursor() as cur:
@@ -126,8 +145,8 @@ def main():
     parser.add_argument("--sleep-sec", type=float, default=3.0, help="Delay between runs for free-tier API rate limits")
     args = parser.parse_args()
 
-    conn = get_writer_connection()
     graph = build_rca_graph()
+    conn = get_writer_connection()
 
     try:
         targets = fetch_target_anomalies(conn, args.anomaly_id, args.top_n, args.include_favorable)
@@ -137,7 +156,10 @@ def main():
 
         for idx, anomaly in enumerate(targets, 1):
             aid = anomaly["anomaly_id"]
-            print(f"\n[{idx}/{len(targets)}] Investigating anomaly_id={aid} | {anomaly['order_date']} | {anomaly['kpi_name']} (z={anomaly['z_score']})")
+            print(
+                f"\n[{idx}/{len(targets)}] Investigating anomaly_id={aid} | "
+                f"{anomaly['order_date']} | {anomaly['kpi_name']} (z={anomaly['z_score']})"
+            )
 
             final_state = graph.invoke(
                 {"anomaly": anomaly, "messages": [], "sql_audit_log": [], "step_count": 0}

@@ -22,6 +22,7 @@ Follow these exact clicks in **Power BI Desktop** (free from Microsoft Store on 
    - `agent.anomaly_events`
    - `agent.vw_rca_ledger_pbi`
 6. Click **Load**.
+   *(Note: Power BI imports PostgreSQL schema tables with a space, e.g., `mart fact_orders` and `agent vw_rca_ledger_pbi`. `powerbi/dax_measures.dax` already matches these exact default table names.)*
 
 ---
 
@@ -45,7 +46,7 @@ Right-click `mart.dim_date` -> **Mark as date table** -> select `date_key`.
 ## Step 3: Paste Your DAX Measures
 1. Home tab -> **Enter data** -> name the table `_Measures` -> click **Load**.
 2. Right-click `_Measures` -> **New measure** -> copy-paste each measure from `powerbi/dax_measures.dax`.
-3. Format currency measures (`Total GMV`, `AOV`) as Currency and rate measures (`Late Delivery Rate %`, `Approval Rate %`, `Avg AI Confidence`) as Percentage.
+3. Format currency measures (`Total GMV`, `AOV`, `GMV 28D Rolling Avg`) as Currency and rate measures (`Late Delivery Rate %`, `On-Time Delivery Rate %`, `Cancellation Rate %`, `GMV vs 28D Baseline %`, `Approval Rate %`, `Avg AI Confidence`) as Percentage.
 
 ---
 

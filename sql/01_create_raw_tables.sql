@@ -3,14 +3,14 @@
 CREATE TABLE IF NOT EXISTS raw.customers (
     customer_id              VARCHAR(32) PRIMARY KEY,
     customer_unique_id       VARCHAR(32) NOT NULL,
-    customer_zip_code_prefix VARCHAR(5),
+    customer_zip_code_prefix VARCHAR(10),
     customer_city            TEXT,
     customer_state           VARCHAR(2)
 );
 
 CREATE TABLE IF NOT EXISTS raw.sellers (
     seller_id              VARCHAR(32) PRIMARY KEY,
-    seller_zip_code_prefix VARCHAR(5),
+    seller_zip_code_prefix VARCHAR(10),
     seller_city            TEXT,
     seller_state           VARCHAR(2)
 );
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS raw.order_reviews (
 );
 
 CREATE TABLE IF NOT EXISTS raw.geolocation (
-    geolocation_zip_code_prefix VARCHAR(5),
+    geolocation_zip_code_prefix VARCHAR(10),
     geolocation_lat             DOUBLE PRECISION,
     geolocation_lng             DOUBLE PRECISION,
     geolocation_city            TEXT,

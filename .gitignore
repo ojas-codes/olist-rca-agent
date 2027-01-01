@@ -1,10 +1,12 @@
 .env
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 venv/
 data/raw/*.csv
 logs/*.json
+eval/eval_results.json
 exports/*.xlsx
 !exports/sample_weekly_ops_action_tracker.xlsx
 .DS_Store

@@ -59,22 +59,34 @@ SELECT
     l.review_status,
     l.reviewer_notes,
     (
-        SELECT STRING_AGG('• ' || (elem->>'finding') || ' (' || (elem->>'metric_evidence') || ')', E'\n')
+        SELECT STRING_AGG(
+            '• ' || COALESCE(elem->>'finding', '') ||
+            CASE
+                WHEN COALESCE(elem->>'metric_evidence', '') <> ''
+                THEN ' (' || (elem->>'metric_evidence') || ')'
+                ELSE ''
+            END,
+            E'\n'
+        )
         FROM jsonb_array_elements(l.confirmed_drivers) AS elem
     ) AS confirmed_drivers_text,
     (
-        SELECT STRING_AGG('• ' || (elem->>'hypothesis'), E'\n')
+        SELECT STRING_AGG('• ' || COALESCE(elem->>'hypothesis', ''), E'\n')
         FROM jsonb_array_elements(l.hypotheses) AS elem
     ) AS hypotheses_text,
     (
-        SELECT STRING_AGG('• ' || elem, E'\n')
+        SELECT STRING_AGG('• ' || COALESCE(elem, ''), E'\n')
         FROM jsonb_array_elements_text(l.data_limitations) AS elem
     ) AS data_limitations_text,
     (
-        SELECT STRING_AGG('• ' || elem, E'\n')
+        SELECT STRING_AGG('• ' || COALESCE(elem, ''), E'\n')
         FROM jsonb_array_elements_text(l.next_tests) AS elem
     ) AS next_tests_text,
-    jsonb_array_length(l.executed_sql_queries) AS sql_query_count,
+    CASE
+        WHEN jsonb_typeof(l.executed_sql_queries) = 'array'
+        THEN jsonb_array_length(l.executed_sql_queries)
+        ELSE 0
+    END AS sql_query_count,
     l.model_used,
     l.created_at
 FROM agent.rca_evidence_ledger l

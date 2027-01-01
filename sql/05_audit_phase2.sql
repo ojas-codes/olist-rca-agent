@@ -25,8 +25,10 @@ SELECT
     has_table_privilege('rca_agent_ro', tbl, 'INSERT') AS can_insert,
     has_table_privilege('rca_agent_ro', tbl, 'DELETE') AS can_delete
 FROM (VALUES
+    ('raw.orders'),
     ('mart.fact_orders'),
     ('mart.fact_order_items'),
     ('mart.daily_kpi_summary'),
-    ('agent.anomaly_events')
+    ('agent.anomaly_events'),
+    ('agent.rca_evidence_ledger')
 ) AS t(tbl);

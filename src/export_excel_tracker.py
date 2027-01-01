@@ -1,28 +1,38 @@
 # Phase 5A: Automated Executive Excel Workbook Generator (Live Formulas, Conditional Formatting, Dropdowns & Charts)
 import argparse
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
-import openpyxl
-from openpyxl.chart import BarChart, LineChart, Reference
-from openpyxl.formatting.rule import CellIsRule
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.datavalidation import DataValidation
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_ROOT / ".env")
+except ImportError:
+    pass
+
+try:
+    import openpyxl
+    from openpyxl.chart import BarChart, LineChart, Reference
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+except ImportError:
+    openpyxl = None
 
 try:
     import psycopg2
     from psycopg2.extras import RealDictCursor
 except ImportError:
     psycopg2 = None
+    RealDictCursor = None
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
-EXPORTS_DIR = Path("exports")
+EXPORTS_DIR = PROJECT_ROOT / "exports"
 EXPORTS_DIR.mkdir(exist_ok=True)
 
 NAVY = "1F3864"
@@ -33,12 +43,14 @@ INPUT_BG = "EDF4FF"
 WHITE = "FFFFFF"
 BORDER_HEX = "D0D7DE"
 
-THIN_BORDER = Border(
-    left=Side(style="thin", color=BORDER_HEX),
-    right=Side(style="thin", color=BORDER_HEX),
-    top=Side(style="thin", color=BORDER_HEX),
-    bottom=Side(style="thin", color=BORDER_HEX),
-)
+
+def _thin_border():
+    return Border(
+        left=Side(style="thin", color=BORDER_HEX),
+        right=Side(style="thin", color=BORDER_HEX),
+        top=Side(style="thin", color=BORDER_HEX),
+        bottom=Side(style="thin", color=BORDER_HEX),
+    )
 
 
 def get_demo_data():
@@ -109,20 +121,33 @@ def get_demo_data():
     ]
 
     sql_logs = [
+        {"anomaly_id": 101, "order_date": "2017-11-24", "step": 0, "tool": "deterministic_integrity_check", "row_count": 1, "sql": "SELECT COUNT(*) AS orders_day, COUNT(DISTINCT EXTRACT(HOUR FROM order_purchase_timestamp)) AS active_hours FROM mart.fact_orders WHERE order_date = '2017-11-24';"},
+        {"anomaly_id": 101, "order_date": "2017-11-24", "step": 1, "tool": "slice_kpi_by_dimension_tool", "row_count": 10, "sql": "WITH seg_orders AS (SELECT oi.order_date, p.category_en AS segment, oi.order_id, f.is_canceled, SUM(oi.line_total) AS order_seg_gmv FROM mart.fact_order_items oi JOIN mart.fact_orders f ON oi.order_id = f.order_id JOIN mart.dim_product p ON oi.product_id = p.product_id WHERE oi.order_date = '2017-11-24' GROUP BY 1, 2, 3, 4) ..."},
         {"anomaly_id": 102, "order_date": "2018-02-26", "step": 0, "tool": "deterministic_integrity_check", "row_count": 1, "sql": "SELECT COUNT(*) AS orders_day, COUNT(DISTINCT EXTRACT(HOUR FROM order_purchase_timestamp)) AS active_hours FROM mart.fact_orders WHERE order_date = '2018-02-26';"},
         {"anomaly_id": 102, "order_date": "2018-02-26", "step": 1, "tool": "slice_kpi_by_dimension_tool", "row_count": 10, "sql": "WITH target AS (SELECT c.customer_state AS segment, ROUND(100.0 * SUM(f.is_late_delivery) / NULLIF(COUNT(*) FILTER (WHERE f.order_status='delivered'), 0), 2) AS target_late_pct FROM mart.fact_orders f JOIN mart.dim_customer c ON f.customer_id = c.customer_id WHERE f.order_date = '2018-02-26' GROUP BY 1) ..."},
-        {"anomaly_id": 101, "order_date": "2017-11-24", "step": 1, "tool": "slice_kpi_by_dimension_tool", "row_count": 10, "sql": "WITH target AS (SELECT p.category_en AS segment, SUM(oi.line_total) AS target_item_gmv FROM mart.fact_order_items oi JOIN mart.dim_product p ON oi.product_id = p.product_id WHERE oi.order_date = '2017-11-24' GROUP BY 1) ..."},
+        {"anomaly_id": 103, "order_date": "2018-03-05", "step": 1, "tool": "slice_kpi_by_dimension_tool", "row_count": 5, "sql": "WITH target AS (SELECT c.macro_region AS segment, ROUND(AVG(f.avg_review_score)::NUMERIC, 2) AS target_review FROM mart.fact_orders f JOIN mart.dim_customer c ON f.customer_id = c.customer_id WHERE f.order_date = '2018-03-05' GROUP BY 1) ..."},
+        {"anomaly_id": 104, "order_date": "2018-04-17", "step": 1, "tool": "slice_kpi_by_dimension_tool", "row_count": 10, "sql": "WITH seg_orders AS (SELECT oi.order_date, p.category_en AS segment, oi.order_id, f.is_canceled FROM mart.fact_order_items oi JOIN mart.fact_orders f ON oi.order_id = f.order_id JOIN mart.dim_product p ON oi.product_id = p.product_id WHERE oi.order_date = '2018-04-17' GROUP BY 1, 2, 3, 4) ..."},
+        {"anomaly_id": 105, "order_date": "2018-05-11", "step": 1, "tool": "slice_kpi_by_dimension_tool", "row_count": 10, "sql": "WITH seg_orders AS (SELECT oi.order_date, p.category_en AS segment, oi.order_id, f.is_canceled, SUM(oi.line_total) AS order_seg_gmv FROM mart.fact_order_items oi JOIN mart.fact_orders f ON oi.order_id = f.order_id JOIN mart.dim_product p ON oi.product_id = p.product_id WHERE oi.order_date = '2018-05-11' GROUP BY 1, 2, 3, 4) ..."},
     ]
     return ledgers, daily_kpis, sql_logs
 
 
 def fetch_postgres_data():
+    if psycopg2 is None:
+        raise ModuleNotFoundError(
+            "psycopg2 is not installed. Run 'pip install -r requirements.txt' or pass '--demo'."
+        )
+    pw = os.getenv("PG_PASSWORD")
+    if not pw or pw == "your_postgres_password_here":
+        raise RuntimeError(
+            "PG_PASSWORD is not configured. Set PG_PASSWORD in .env or run with '--demo'."
+        )
     conn = psycopg2.connect(
         host=os.getenv("PG_HOST", "localhost"),
         port=os.getenv("PG_PORT", "5432"),
         dbname=os.getenv("PG_DB", "olist_rca"),
         user=os.getenv("PG_USER", "postgres"),
-        password=os.getenv("PG_PASSWORD"),
+        password=pw,
     )
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -166,6 +191,7 @@ def fetch_postgres_data():
 
 
 def _style_header_row(ws, row_idx: int, col_count: int):
+    border = _thin_border()
     fill = PatternFill("solid", fgColor=NAVY)
     font = Font(name="Calibri", size=11, bold=True, color=WHITE)
     for col in range(1, col_count + 1):
@@ -173,11 +199,15 @@ def _style_header_row(ws, row_idx: int, col_count: int):
         cell.fill = fill
         cell.font = font
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = THIN_BORDER
+        cell.border = border
     ws.row_dimensions[row_idx].height = 28
 
 
 def build_workbook(ledgers: list[dict], daily_kpis: list[dict], sql_logs: list[dict], output_path: Path):
+    if openpyxl is None:
+        raise ModuleNotFoundError("openpyxl is not installed. Run: pip install -r requirements.txt")
+
+    border = _thin_border()
     wb = openpyxl.Workbook()
 
     # TAB 1: Executive_Summary
@@ -223,7 +253,7 @@ def build_workbook(ledgers: list[dict], daily_kpis: list[dict], sql_logs: list[d
         fill = PatternFill("solid", fgColor=ZEBRA if offset % 2 == 0 else WHITE)
         for c in range(1, 4):
             ws_sum.cell(offset, c).fill = fill
-            ws_sum.cell(offset, c).border = THIN_BORDER
+            ws_sum.cell(offset, c).border = border
         ws_sum.row_dimensions[offset].height = 22
 
     ws_sum["A13"] = "Root-Cause Category"
@@ -248,18 +278,19 @@ def build_workbook(ledgers: list[dict], daily_kpis: list[dict], sql_logs: list[d
         c_pct.number_format = "0.0%"
         c_pct.alignment = Alignment(horizontal="center")
         for c in range(1, 4):
-            ws_sum.cell(idx, c).border = THIN_BORDER
+            ws_sum.cell(idx, c).border = border
             ws_sum.cell(idx, c).fill = PatternFill("solid", fgColor=ZEBRA if idx % 2 == 0 else WHITE)
 
     ws_sum.cell(20, 1, "TOTAL").font = Font(name="Calibri", size=10, bold=True)
     ws_sum.cell(20, 2, "=SUM(B14:B19)").font = Font(name="Calibri", size=10, bold=True)
+    ws_sum.cell(20, 2).number_format = "#,##0"
     ws_sum.cell(20, 2).alignment = Alignment(horizontal="center")
     ws_sum.cell(20, 3, "=SUM(C14:C19)").font = Font(name="Calibri", size=10, bold=True)
     ws_sum.cell(20, 3).number_format = "0.0%"
     ws_sum.cell(20, 3).alignment = Alignment(horizontal="center")
     for c in range(1, 4):
         ws_sum.cell(20, c).fill = PatternFill("solid", fgColor=SUB_BG)
-        ws_sum.cell(20, c).border = THIN_BORDER
+        ws_sum.cell(20, c).border = border
 
     bar = BarChart()
     bar.type = "col"
@@ -328,7 +359,7 @@ def build_workbook(ledgers: list[dict], daily_kpis: list[dict], sql_logs: list[d
         for c_idx, val in enumerate(values, start=1):
             cell = ws_log.cell(idx, c_idx, val)
             cell.font = Font(name="Calibri", size=10)
-            cell.border = THIN_BORDER
+            cell.border = border
             cell.fill = input_fill if c_idx >= 16 else row_fill
             cell.alignment = Alignment(
                 vertical="top",
@@ -394,7 +425,7 @@ def build_workbook(ledgers: list[dict], daily_kpis: list[dict], sql_logs: list[d
         ]
         for c_idx, v in enumerate(vals, start=1):
             cell = ws_kpi.cell(idx, c_idx, v)
-            cell.border = THIN_BORDER
+            cell.border = border
             cell.font = Font(name="Calibri", size=10)
             cell.alignment = Alignment(horizontal="center")
             if c_idx == 2:
@@ -436,7 +467,7 @@ def build_workbook(ledgers: list[dict], daily_kpis: list[dict], sql_logs: list[d
         ]
         for c_idx, v in enumerate(vals, start=1):
             cell = ws_sql.cell(idx, c_idx, v)
-            cell.border = THIN_BORDER
+            cell.border = border
             cell.font = Font(name="Consolas" if c_idx == 6 else "Calibri", size=9 if c_idx == 6 else 10)
             cell.alignment = Alignment(vertical="top", horizontal="left" if c_idx in (4, 6) else "center", wrap_text=(c_idx == 6))
         ws_sql.row_dimensions[idx].height = 36

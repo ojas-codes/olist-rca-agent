@@ -7,7 +7,7 @@ Follow these steps in order. You do **not** need to write any code—every scrip
 ## Step 1: Install the 4 Free Tools (15 minutes)
 1. **PostgreSQL 16** (includes pgAdmin): https://www.postgresql.org/download/  
    *Remember the password you choose for user `postgres`. Keep default port `5432`.*
-2. **Python 3.11 or 3.12**: https://www.python.org/downloads/  
+2. **Python 3.11+** (3.11 through 3.14 supported): https://www.python.org/downloads/  
    *On Windows, tick **"Add python.exe to PATH"** before clicking Install.*
 3. **VS Code** (optional): https://code.visualstudio.com/
 4. **Power BI Desktop** (Windows): Free from the **Microsoft Store**.
@@ -70,6 +70,8 @@ Open `eval/eval_report.md` for your resume-ready accuracy scorecard.
 ### Phase 5A — Export Live-Formula Executive Excel Workbook
 ```bash
 python -m src.export_excel_tracker
+# Or generate a demo workbook without PostgreSQL:
+python -m src.export_excel_tracker --demo
 ```
 Open the generated `.xlsx` inside `exports/`.
 

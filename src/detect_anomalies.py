@@ -1,12 +1,23 @@
 # Phase 2: Refined Deterministic Anomaly Detector (Rolling Median/MAD + IQR + Weekend Split + Materiality)
 import os
+import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
-import psycopg2
-from psycopg2.extras import execute_values
 from dotenv import load_dotenv
 
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+load_dotenv(PROJECT_ROOT / ".env")
+
+try:
+    import psycopg2
+    from psycopg2.extras import execute_values
+except ImportError:
+    psycopg2 = None
+    execute_values = None
 
 ACTIVE_START_DATE = "2017-01-15"
 ACTIVE_END_DATE = "2018-08-20"
@@ -17,6 +28,9 @@ WEEKDAY_WINDOW, WEEKDAY_MIN_PERIODS = 20, 10
 WEEKEND_WINDOW, WEEKEND_MIN_PERIODS = 8, 4
 
 MIN_DAILY_ORDERS = 50
+MIN_SCALE_EPS = 1e-6
+MAX_Z_ABS = 999.0
+MAX_PCT_DEV_ABS = 999999.0
 Z_THRESHOLD = 3.0
 EXTREME_Z_THRESHOLD = 4.0
 IQR_MULTIPLIER = 1.75
@@ -31,12 +45,19 @@ KPI_CONFIG = {
 
 
 def get_connection():
+    if psycopg2 is None:
+        raise ModuleNotFoundError("psycopg2 is not installed. Run: pip install -r requirements.txt")
+    pw = os.getenv("PG_PASSWORD")
+    if not pw or pw == "your_postgres_password_here":
+        raise RuntimeError(
+            "PG_PASSWORD is not configured. Copy .env.example to .env and set your real PostgreSQL password."
+        )
     return psycopg2.connect(
         host=os.getenv("PG_HOST", "localhost"),
         port=os.getenv("PG_PORT", "5432"),
         dbname=os.getenv("PG_DB", "olist_rca"),
         user=os.getenv("PG_USER", "postgres"),
-        password=os.getenv("PG_PASSWORD"),
+        password=pw,
     )
 
 
@@ -55,6 +76,9 @@ def fetch_daily_kpis(conn) -> pd.DataFrame:
         columns = [desc[0] for desc in cur.description]
 
     df = pd.DataFrame(rows, columns=columns)
+    if df.empty:
+        return df
+
     dt = pd.to_datetime(df["order_date"])
     df["order_date"] = dt.dt.date
     df["is_weekend"] = dt.dt.dayofweek >= 5
@@ -79,8 +103,10 @@ def _rolling_mad(arr: np.ndarray) -> float:
 
 
 def _score_slice(sub_df: pd.DataFrame, kpi: str, cfg: dict, window: int, min_periods: int) -> list[tuple]:
+    if sub_df.empty:
+        return []
     sub = sub_df.sort_values("order_date").reset_index(drop=True)
-    series = sub[kpi]
+    series = pd.to_numeric(sub[kpi], errors="coerce")
     shifted = series.shift(1)
 
     rolling_mean = shifted.rolling(window=window, min_periods=min_periods).mean()
@@ -109,11 +135,12 @@ def _score_slice(sub_df: pd.DataFrame, kpi: str, cfg: dict, window: int, min_per
         if total_orders < MIN_DAILY_ORDERS or pd.isna(actual) or pd.isna(med_val):
             continue
 
-        if pd.notna(r_scale) and r_scale > 0:
+        # Guard against zero or IEEE-754 floating-point residual MAD on tied/zero-inflated series
+        if pd.notna(r_scale) and float(r_scale) > MIN_SCALE_EPS:
             z_val = (float(actual) - float(med_val)) / float(r_scale)
             baseline_ref = float(med_val)
             spread_logged = float(r_scale)
-        elif pd.notna(std_val) and std_val > 0:
+        elif pd.notna(std_val) and float(std_val) > MIN_SCALE_EPS and pd.notna(mean_val):
             z_val = (float(actual) - float(mean_val)) / float(std_val)
             baseline_ref = float(mean_val)
             spread_logged = float(std_val)
@@ -123,9 +150,12 @@ def _score_slice(sub_df: pd.DataFrame, kpi: str, cfg: dict, window: int, min_per
         if abs(float(actual) - baseline_ref) < cfg["min_abs_delta"]:
             continue
 
+        z_val = float(np.clip(z_val, -MAX_Z_ABS, MAX_Z_ABS))
         abs_z = abs(z_val)
         is_z_breach = abs_z >= Z_THRESHOLD
-        is_iqr_breach = bool(actual < low_val or actual > high_val)
+        is_iqr_breach = bool(
+            pd.notna(low_val) and pd.notna(high_val) and (actual < low_val or actual > high_val)
+        )
 
         if is_z_breach and is_iqr_breach:
             method = "ROBUST_Z_AND_IQR"
@@ -140,20 +170,24 @@ def _score_slice(sub_df: pd.DataFrame, kpi: str, cfg: dict, window: int, min_per
         else:
             business_impact = "ADVERSE" if direction == "SPIKE" else "FAVORABLE"
 
-        pct_dev = ((float(actual) - baseline_ref) / baseline_ref) * 100.0 if baseline_ref != 0 else None
+        if abs(baseline_ref) > MIN_SCALE_EPS:
+            raw_pct = ((float(actual) - baseline_ref) / baseline_ref) * 100.0
+            pct_dev = round(float(np.clip(raw_pct, -MAX_PCT_DEV_ABS, MAX_PCT_DEV_ABS)), 2)
+        else:
+            pct_dev = None
 
         records.append(
             (
                 sub.loc[idx, "order_date"],
                 kpi,
                 round(float(actual), 4),
-                round(float(mean_val), 4),
+                round(float(mean_val), 4) if pd.notna(mean_val) else None,
                 round(float(med_val), 4),
                 round(spread_logged, 4),
-                round(float(low_val), 4),
-                round(float(high_val), 4),
-                round(float(z_val), 3),
-                round(float(pct_dev), 2) if pct_dev is not None else None,
+                round(float(low_val), 4) if pd.notna(low_val) else None,
+                round(float(high_val), 4) if pd.notna(high_val) else None,
+                round(z_val, 3),
+                pct_dev,
                 direction,
                 business_impact,
                 method,
@@ -165,6 +199,8 @@ def _score_slice(sub_df: pd.DataFrame, kpi: str, cfg: dict, window: int, min_per
 
 
 def detect_kpi_anomalies(df: pd.DataFrame, kpi: str, cfg: dict) -> list[tuple]:
+    if df.empty:
+        return []
     if cfg.get("split_by_weekend"):
         weekday_recs = _score_slice(df[~df["is_weekend"]], kpi, cfg, WEEKDAY_WINDOW, WEEKDAY_MIN_PERIODS)
         weekend_recs = _score_slice(df[df["is_weekend"]], kpi, cfg, WEEKEND_WINDOW, WEEKEND_MIN_PERIODS)
@@ -197,9 +233,19 @@ def refresh_pending_anomalies(conn, records: list[tuple]) -> int:
             detected_at      = NOW();
     """
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM agent.anomaly_events WHERE investigation_status = 'PENDING';")
         if records:
             execute_values(cur, upsert_sql, records)
+            flagged_keys = tuple((r[0], r[1]) for r in records)
+            cur.execute(
+                """
+                DELETE FROM agent.anomaly_events
+                WHERE investigation_status = 'PENDING'
+                  AND (order_date, kpi_name) NOT IN %s;
+                """,
+                (flagged_keys,),
+            )
+        else:
+            cur.execute("DELETE FROM agent.anomaly_events WHERE investigation_status = 'PENDING';")
     conn.commit()
     return len(records)
 
@@ -208,6 +254,10 @@ def main():
     conn = get_connection()
     try:
         df = fetch_daily_kpis(conn)
+        if df.empty:
+            raise RuntimeError(
+                "mart.daily_kpi_summary is empty. Run 'python -m src.setup_database' (Phase 1) first."
+            )
         print(f"Loaded {len(df)} daily KPI rows ({df['order_date'].min()} to {df['order_date'].max()}).")
 
         all_records = []

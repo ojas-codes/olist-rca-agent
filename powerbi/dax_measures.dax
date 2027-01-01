@@ -46,9 +46,13 @@ AVERAGE('mart fact_orders'[avg_review_score])
 GMV 28D Rolling Avg =
 VAR CurrentDt = MAX('mart dim_date'[date_key])
 RETURN
-CALCULATE(
-    AVERAGEX(VALUES('mart dim_date'[date_key]), [Total GMV]),
-    DATESINPERIOD('mart dim_date'[date_key], CurrentDt - 1, -28, DAY)
+IF(
+    ISBLANK(CurrentDt) || ISBLANK([Total GMV]),
+    BLANK(),
+    CALCULATE(
+        AVERAGEX(VALUES('mart dim_date'[date_key]), COALESCE([Total GMV], 0)),
+        DATESINPERIOD('mart dim_date'[date_key], CurrentDt - 1, -28, DAY)
+    )
 )
 
 GMV vs 28D Baseline % =
@@ -89,14 +93,30 @@ AVERAGE('agent vw_rca_ledger_pbi'[steps_taken])
 // --- 4. Dynamic AI Brief Card ---
 Selected AI Brief =
 IF(
-    HASONEVALUE('agent vw_rca_ledger_pbi'[order_date]),
+    HASONEVALUE('agent vw_rca_ledger_pbi'[anomaly_id]),
     SELECTEDVALUE('agent vw_rca_ledger_pbi'[executive_summary]),
-    "Click any anomaly row or flagged spike on the trend chart to read the AI Root-Cause Brief."
+    IF(
+        HASONEVALUE('agent vw_rca_ledger_pbi'[order_date]),
+        CONCATENATEX(
+            'agent vw_rca_ledger_pbi',
+            "[" & 'agent vw_rca_ledger_pbi'[kpi_name] & "] " & 'agent vw_rca_ledger_pbi'[executive_summary],
+            UNICHAR(10) & UNICHAR(10)
+        ),
+        "Click any anomaly row or flagged spike on the trend chart to read the AI Root-Cause Brief."
+    )
 )
 
 Selected Confirmed Drivers =
 IF(
-    HASONEVALUE('agent vw_rca_ledger_pbi'[order_date]),
+    HASONEVALUE('agent vw_rca_ledger_pbi'[anomaly_id]),
     SELECTEDVALUE('agent vw_rca_ledger_pbi'[confirmed_drivers_text]),
-    "Select an investigated anomaly to inspect SQL-verified drivers."
+    IF(
+        HASONEVALUE('agent vw_rca_ledger_pbi'[order_date]),
+        CONCATENATEX(
+            'agent vw_rca_ledger_pbi',
+            "[" & 'agent vw_rca_ledger_pbi'[kpi_name] & "]" & UNICHAR(10) & 'agent vw_rca_ledger_pbi'[confirmed_drivers_text],
+            UNICHAR(10) & UNICHAR(10)
+        ),
+        "Select an investigated anomaly to inspect SQL-verified drivers."
+    )
 )

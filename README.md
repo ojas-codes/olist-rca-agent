@@ -49,3 +49,8 @@ An end-to-end **Production Data Analytics & Agentic AI system** built on the Oli
 
 ## Quick Start
 See [`SETUP_GUIDE_BEGINNER.md`](SETUP_GUIDE_BEGINNER.md) for step-by-step setup and [`powerbi/POWERBI_SETUP_GUIDE.md`](powerbi/POWERBI_SETUP_GUIDE.md) for Power BI setup.
+
+Run offline deterministic unit tests anytime with:
+```bash
+python -m unittest discover -s tests -v
+```

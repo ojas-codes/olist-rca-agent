@@ -1,19 +1,37 @@
 # Phase 3 HITL Governance: Interactive Human-in-the-Loop Ledger Approval Tool
 import os
-import psycopg2
-from psycopg2.extras import RealDictCursor
+import sys
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+load_dotenv(PROJECT_ROOT / ".env")
+
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    psycopg2 = None
+    RealDictCursor = None
 
 
 def get_conn():
+    if psycopg2 is None:
+        raise ModuleNotFoundError("psycopg2 is not installed. Run: pip install -r requirements.txt")
+    pw = os.getenv("PG_PASSWORD")
+    if not pw or pw == "your_postgres_password_here":
+        raise RuntimeError(
+            "PG_PASSWORD is not configured. Copy .env.example to .env and set your real PostgreSQL password."
+        )
     return psycopg2.connect(
         host=os.getenv("PG_HOST", "localhost"),
         port=os.getenv("PG_PORT", "5432"),
         dbname=os.getenv("PG_DB", "olist_rca"),
         user=os.getenv("PG_USER", "postgres"),
-        password=os.getenv("PG_PASSWORD"),
+        password=pw,
     )
 
 
@@ -43,7 +61,10 @@ def main():
         for row in rows:
             print("=" * 72)
             print(f"Anomaly #{row['anomaly_id']} | Date: {row['order_date']} | KPI: {row['kpi_name']} ({row['severity']})")
-            print(f"Category: {row['root_cause_category']} | Pipeline: {row['pipeline_health_status']} | Confidence: {row['confidence_score']}")
+            print(
+                f"Category: {row['root_cause_category']} | "
+                f"Pipeline: {row['pipeline_health_status']} | Confidence: {row['confidence_score']}"
+            )
             print(f"Primary Driver: {row['primary_driver_entity']}")
             print(f"\nSummary:\n{row['executive_summary']}")
             print(f"\nConfirmed Drivers:\n{row['confirmed_drivers_text']}")
